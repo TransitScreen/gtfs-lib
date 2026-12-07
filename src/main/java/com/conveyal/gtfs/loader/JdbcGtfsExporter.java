@@ -82,11 +82,37 @@ public class JdbcGtfsExporter {
      * Utility method to check if an exception uses a specific service.
      */
     public boolean exceptionInvolvesService(ScheduleException ex, String serviceId) {
+        // Actionfigure: day-of-week exceptions (Monday to Sunday: run that day's schedule) and No Service exceptions
+        // apply to every calendar, and their service lists are always empty. Without this, they matched no calendar,
+        // so they were left out of the exported calendar_dates.txt and the regular schedule ran on their dates. Every
+        // calendar has to reach ScheduleException.serviceRunsOn, which decides whether it's added or removed.
+        if (ex.exemplar != null) {
+            switch (ex.exemplar) {
+                case MONDAY:
+                case TUESDAY:
+                case WEDNESDAY:
+                case THURSDAY:
+                case FRIDAY:
+                case SATURDAY:
+                case SUNDAY:
+                case NO_SERVICE:
+                    return true;
+                default:
+                    break;
+            }
+        }
         return (
             ex.addedService.contains(serviceId) ||
             ex.removedService.contains(serviceId) ||
             ex.customSchedule.contains(serviceId)
         );
+    }
+
+    /**
+     * Actionfigure: describes a calendar_dates.txt exception_type for the conflicting schedule exceptions message.
+     */
+    private static String describeExceptionType(int exceptionType) {
+        return exceptionType == 1 ? "runs" : "doesn't run";
     }
 
     /**
@@ -179,6 +205,9 @@ public class JdbcGtfsExporter {
                     for (Calendar cal : calendars) {
                         Service service = new Service(cal.service_id);
                         service.calendar = cal;
+                        // Actionfigure: the name of the exception that wrote each date's row, for the conflict message
+                        // below.
+                        Map<LocalDate, String> exceptionNameForDate = new HashMap<>();
                         for (ScheduleException ex : calendarExceptions.stream()
                             .filter(ex -> exceptionInvolvesService(ex, cal.service_id))
                             .collect(Collectors.toList())
@@ -195,10 +224,30 @@ public class JdbcGtfsExporter {
                                 calendarDate.exception_type = ex.serviceRunsOn(cal) ? 1 : 2;
                                 LOG.info("Adding exception {} (type={}) for calendar {} on date {}", ex.name, calendarDate.exception_type, cal.service_id, date);
 
-                                if (service.calendar_dates.containsKey(date))
-                                    throw new IllegalArgumentException("Duplicate schedule exceptions on " + date);
+                                // Actionfigure: calendar_dates.txt can only have one row per calendar and date. If
+                                // another exception already wrote the same row (both say the calendar runs, or both
+                                // say it doesn't), skip this one. If they disagree, the export can't choose between
+                                // them, so fail with a message that names both exceptions.
+                                CalendarDate existingCalendarDate = service.calendar_dates.get(date);
+                                if (existingCalendarDate != null) {
+                                    if (existingCalendarDate.exception_type == calendarDate.exception_type) {
+                                        LOG.info("Skipping exception {} for calendar {} on date {}: same as exception {}",
+                                            ex.name, cal.service_id, date, exceptionNameForDate.get(date));
+                                        continue;
+                                    }
+                                    throw new IllegalArgumentException(String.format(
+                                        "Conflicting schedule exceptions on %s for calendar \"%s\": exception \"%s\" says it %s, but exception \"%s\" says it %s. Change or delete one of these exceptions.",
+                                        date,
+                                        cal.service_id,
+                                        exceptionNameForDate.get(date),
+                                        describeExceptionType(existingCalendarDate.exception_type),
+                                        ex.name,
+                                        describeExceptionType(calendarDate.exception_type)
+                                    ));
+                                }
 
                                 service.calendar_dates.put(date, calendarDate);
+                                exceptionNameForDate.put(date, ex.name);
                                 calendarDateCount += 1;
                             }
                         }
